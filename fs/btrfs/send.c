@@ -178,6 +178,7 @@ struct send_ctx {
 	u64 cur_inode_size;
 	u64 cur_inode_mode;
 	u64 cur_inode_rdev;
+	u64 cur_inode_fileattr;
 	u64 cur_inode_last_extent;
 	u64 cur_inode_next_write_offset;
 	bool cur_inode_new;
@@ -2646,6 +2647,87 @@ out:
 	return ret;
 }
 
+/*
+ * Mask of inode flags that MUST be applied on the receive side before any
+ * write/clone/truncate hits the inode:
+ *
+ *  - NODATACOW (and its implied companion NODATASUM): btrfs_fileattr_set
+ *    silently drops FS_NOCOW_FL on a regular file with i_size != 0, so
+ *    the receiver only honors +C while the inode is still empty.
+ *  - NOCOMPRESS: when the destination's parent directory carries
+ *    BTRFS_INODE_COMPRESS or the destination filesystem is mounted with
+ *    a compress option, the receiver's writes inherit compression unless
+ *    NOCOMPRESS is set on the inode beforehand. Setting +m post-write
+ *    only suppresses future writes; the data already on disk stays
+ *    compressed.
+ *
+ * The remaining flags (IMMUTABLE, APPEND, SYNC, NOATIME, DIRSYNC,
+ * NODUMP, COMPRESS) MUST NOT be applied here: setting IMMUTABLE/APPEND
+ * on the empty orphan would block the receive's subsequent
+ * rename/write/chown/utimes operations on the inode. Those flags are
+ * emitted in full at finish_inode_if_needed() time, after all other
+ * per-inode operations have completed. COMPRESS lands via the
+ * btrfs.compression set_xattr command emitted from the per-key iterator
+ * (XATTR_ITEM keys sort before EXTENT_DATA keys for the same objectid),
+ * which both sets BTRFS_INODE_COMPRESS and records the chosen algorithm.
+ */
+#define BTRFS_INODE_FILEATTR_PRE_WRITE \
+	(BTRFS_INODE_NODATACOW | BTRFS_INODE_NODATASUM | \
+	 BTRFS_INODE_NOCOMPRESS)
+
+/*
+ * Mask of inode flags that block VFS modification when set on the receive
+ * side. IMMUTABLE makes notify_change() return -EPERM, blocking every
+ * subsequent operation on the inode (write, clone, truncate, fallocate,
+ * chown, chmod, utimes, rename, unlink, link). APPEND additionally blocks
+ * rename/unlink/link. For an incremental send to a destination inode that
+ * carries either of these flags from a previous sync, a FILEATTR command
+ * with these bits cleared must be emitted before the iterator dispatches
+ * any EXTENT_DATA keys for the inode; finish_inode_if_needed() then
+ * restores the final left_fileattr at the end of inode processing.
+ */
+#define BTRFS_INODE_FILEATTR_BLOCKS_VFS_CHANGE \
+	(BTRFS_INODE_IMMUTABLE | BTRFS_INODE_APPEND)
+
+/*
+ * Emit a FILEATTR command for a new inode immediately after its orphan-create
+ * command, carrying only the pre-write subset of flags (see the mask comment
+ * above). Symlinks are excluded, matching the existing changed-inode path in
+ * finish_inode_if_needed().
+ *
+ * For the current inode (ino == sctx->cur_ino) the cached cur_inode_*
+ * fields populated by changed_inode() are reused. For an out-of-order
+ * parent directory created by process_recorded_refs() - whose inum is
+ * higher than a child's so it is materialized before its own changed_inode
+ * visit - the inode item is read explicitly via get_inode_info().
+ */
+static int send_fileattr_for_new_inode(struct send_ctx *sctx, u64 ino, u64 gen)
+{
+	u64 mode, fileattr;
+
+	if (ino == sctx->cur_ino) {
+		mode = sctx->cur_inode_mode;
+		fileattr = sctx->cur_inode_fileattr;
+	} else {
+		struct btrfs_inode_info info;
+		int ret = get_inode_info(sctx->send_root, ino, &info);
+
+		if (ret < 0)
+			return ret;
+		mode = info.mode;
+		fileattr = info.fileattr;
+	}
+
+	if (S_ISLNK(mode))
+		return 0;
+
+	fileattr &= BTRFS_INODE_FILEATTR_PRE_WRITE;
+	if (fileattr == 0)
+		return 0;
+
+	return send_fileattr(sctx, ino, gen, fileattr);
+}
+
 static int send_chown(struct send_ctx *sctx, u64 ino, u64 gen, u64 uid, u64 gid)
 {
 	int ret = 0;
@@ -2952,11 +3034,14 @@ static int send_create_inode_if_needed(struct send_ctx *sctx)
 	}
 
 	ret = send_create_inode(sctx, sctx->cur_ino);
+	if (ret < 0)
+		return ret;
 
-	if (ret == 0 && S_ISDIR(sctx->cur_inode_mode))
+	if (S_ISDIR(sctx->cur_inode_mode))
 		cache_dir_created(sctx, sctx->cur_ino);
 
-	return ret;
+	return send_fileattr_for_new_inode(sctx, sctx->cur_ino,
+					   sctx->cur_inode_gen);
 }
 
 struct recorded_ref {
@@ -4408,6 +4493,10 @@ static int process_recorded_refs(struct send_ctx *sctx, int *pending_move)
 				if (ret < 0)
 					goto out;
 				cache_dir_created(sctx, cur->dir);
+				ret = send_fileattr_for_new_inode(sctx,
+							cur->dir, cur->dir_gen);
+				if (ret < 0)
+					goto out;
 			}
 		}
 
@@ -6603,8 +6692,11 @@ static int finish_inode_if_needed(struct send_ctx *sctx, bool at_end)
 
 	if (!sctx->parent_root || sctx->cur_inode_new) {
 		need_chown = 1;
-		if (!S_ISLNK(sctx->cur_inode_mode))
+		if (!S_ISLNK(sctx->cur_inode_mode)) {
 			need_chmod = 1;
+			if (left_fileattr)
+				need_fileattr = true;
+		}
 		if (sctx->cur_inode_next_write_offset == sctx->cur_inode_size)
 			need_truncate = 0;
 	} else {
@@ -6623,7 +6715,9 @@ static int finish_inode_if_needed(struct send_ctx *sctx, bool at_end)
 			need_chown = 1;
 		if (!S_ISLNK(sctx->cur_inode_mode) && left_mode != right_mode)
 			need_chmod = 1;
-		if (!S_ISLNK(sctx->cur_inode_mode) && left_fileattr != right_fileattr)
+		if (!S_ISLNK(sctx->cur_inode_mode) &&
+		    (left_fileattr != right_fileattr ||
+		     (right_fileattr & BTRFS_INODE_FILEATTR_BLOCKS_VFS_CHANGE)))
 			need_fileattr = true;
 		if ((old_size == sctx->cur_inode_size) ||
 		    (sctx->cur_inode_size > old_size &&
@@ -6677,12 +6771,6 @@ static int finish_inode_if_needed(struct send_ctx *sctx, bool at_end)
 		if (ret < 0)
 			goto out;
 	}
-	if (need_fileattr) {
-		ret = send_fileattr(sctx, sctx->cur_ino, sctx->cur_inode_gen,
-				    left_fileattr);
-		if (ret < 0)
-			goto out;
-	}
 
 	if (proto_cmd_ok(sctx, BTRFS_SEND_C_ENABLE_VERITY)
 	    && sctx->cur_inode_needs_verity) {
@@ -6723,6 +6811,20 @@ static int finish_inode_if_needed(struct send_ctx *sctx, bool at_end)
 		else
 			ret = send_utimes(sctx, sctx->cur_ino, sctx->cur_inode_gen);
 
+		if (ret < 0)
+			goto out;
+	}
+
+	/*
+	 * Emit fileattr LAST. IMMUTABLE/APPEND set on an inode block any
+	 * subsequent VFS modification (notify_change returns -EPERM on
+	 * IS_IMMUTABLE), so the receiver must apply the inode's flags
+	 * after all other per-inode operations (chown, chmod, capabilities,
+	 * utimes, child dir moves) have completed.
+	 */
+	if (need_fileattr) {
+		ret = send_fileattr(sctx, sctx->cur_ino, sctx->cur_inode_gen,
+				    left_fileattr);
 		if (ret < 0)
 			goto out;
 	}
@@ -6864,8 +6966,13 @@ static int changed_inode(struct send_ctx *sctx,
 				sctx->left_path->nodes[0], left_ii);
 		sctx->cur_inode_rdev = btrfs_inode_rdev(
 				sctx->left_path->nodes[0], left_ii);
+		sctx->cur_inode_fileattr = btrfs_inode_flags(
+				sctx->left_path->nodes[0], left_ii);
 		if (sctx->cur_ino != BTRFS_FIRST_FREE_OBJECTID)
 			ret = send_create_inode_if_needed(sctx);
+		else
+			ret = send_fileattr_for_new_inode(sctx, sctx->cur_ino,
+							  sctx->cur_inode_gen);
 	} else if (result == BTRFS_COMPARE_TREE_DELETED) {
 		sctx->cur_inode_gen = right_gen;
 		sctx->cur_inode_new = false;
@@ -6926,6 +7033,9 @@ static int changed_inode(struct send_ctx *sctx,
 				sctx->cur_inode_rdev = btrfs_inode_rdev(
 						sctx->left_path->nodes[0],
 						left_ii);
+				sctx->cur_inode_fileattr = btrfs_inode_flags(
+						sctx->left_path->nodes[0],
+						left_ii);
 				ret = send_create_inode_if_needed(sctx);
 				if (ret < 0)
 					return ret;
@@ -6941,17 +7051,30 @@ static int changed_inode(struct send_ctx *sctx,
 				sctx->send_progress = sctx->cur_ino + 1;
 
 				/*
-				 * Now process all extents and xattrs of the
-				 * inode as if they were all new.
+				 * Now process all xattrs and extents of the
+				 * inode as if they were all new. Xattrs
+				 * before extents: storage-layout xattrs like
+				 * btrfs.compress select the compression
+				 * algorithm applied to writes the receiver
+				 * performs, so they must land before any
+				 * EXTENT_DATA write/clone for the inode.
+				 * (For the non-new_gen path, the per-key
+				 * iterator already orders XATTR_ITEM keys
+				 * before EXTENT_DATA keys via the btrfs_key
+				 * sort order; this branch bypasses the
+				 * iterator so the ordering must be enforced
+				 * here.)
 				 */
-				ret = process_all_extents(sctx);
+				ret = process_all_new_xattrs(sctx);
 				if (ret < 0)
 					return ret;
-				ret = process_all_new_xattrs(sctx);
+				ret = process_all_extents(sctx);
 				if (ret < 0)
 					return ret;
 			}
 		} else {
+			u64 right_fileattr;
+
 			sctx->cur_inode_gen = left_gen;
 			sctx->cur_inode_new = false;
 			sctx->cur_inode_new_gen = false;
@@ -6960,6 +7083,33 @@ static int changed_inode(struct send_ctx *sctx,
 					sctx->left_path->nodes[0], left_ii);
 			sctx->cur_inode_mode = btrfs_inode_mode(
 					sctx->left_path->nodes[0], left_ii);
+
+			/*
+			 * Phase-0 fileattr emission: if the destination inode
+			 * already has IMMUTABLE/APPEND set from a previous
+			 * sync, every subsequent VFS modification (writes from
+			 * EXTENT_DATA keys, the rename emitted by
+			 * process_recorded_refs, chown/chmod/utimes from
+			 * finish_inode_if_needed) would fail with -EPERM on
+			 * the receive side. Emit a FILEATTR command now
+			 * carrying right_fileattr with those bits cleared:
+			 * INODE_ITEM dispatch precedes XATTR_ITEM and
+			 * EXTENT_DATA keys for the same objectid, so this
+			 * lands on the wire before any operation that the
+			 * blocking flags would reject. Phase 2 in
+			 * finish_inode_if_needed() restores the final
+			 * left_fileattr.
+			 */
+			right_fileattr = btrfs_inode_flags(
+					sctx->right_path->nodes[0], right_ii);
+			if (!S_ISLNK(sctx->cur_inode_mode) &&
+			    (right_fileattr & BTRFS_INODE_FILEATTR_BLOCKS_VFS_CHANGE)) {
+				ret = send_fileattr(sctx, sctx->cur_ino,
+					sctx->cur_inode_gen,
+					right_fileattr & ~BTRFS_INODE_FILEATTR_BLOCKS_VFS_CHANGE);
+				if (ret < 0)
+					return ret;
+			}
 		}
 	}
 
